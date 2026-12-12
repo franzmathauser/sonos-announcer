@@ -3,4 +3,5 @@
 !requirements.txt
 !test_app.py
 !test_mcp.py
+!test_audio.py
 !test_tts.py

@@ -1,6 +1,6 @@
 # Spec: Sonos-Durchsage als Docker-Dienst (NAS)
 
-Stand: 2026-12-12 · Version 5 (MCP-Interface + CSRF-Schutz) · Status: freigegeben
+Stand: 2026-12-12 · Version 6 (Audio-Aufnahme vom iPhone) · Status: freigegeben
 
 > Öffentliches Repo: Raumnamen, IPs und Player-IDs in diesem Dokument sind **Platzhalter**. Die echten Werte stehen
 > nur in der lokalen `.env` (nie eingecheckt).
@@ -34,8 +34,10 @@ Raumauswahl an einen Dienst im Heimnetz (Synology DS1823xs+). Der Dienst erzeugt
 | Kind2 | Play:1 | 192.168.1.100 | RINCON_000000000002 |
 | Schlafzimmer | Play:3 | 192.168.1.106 | RINCON_000000000003 |
 | Küche | Play:3 | 192.168.1.102 | RINCON_000000000004 |
+| Wohnzimmer | Playbar (+ Sub) | 192.168.1.99 | RINCON_000000000005 |
 
-Wohnzimmer bewusst ausgeschlossen. Voraussetzungen (README):
+Wohnzimmer (seit 2026-12-12 dabei): Ansagen gehen an die **Playbar** (Hauptgerät mit `AUDIO_CLIP`); der Sub hat
+kein `AUDIO_CLIP` und wird nicht angesprochen. Voraussetzungen (README):
 - feste IP im Router für die vier Boxen **und das NAS** (die NIC im selben Subnetz wie die Boxen)
 - Port 8080 auf dem NAS frei und in der DSM-Firewall für das LAN offen; keine Client-Isolation im WLAN
 - **keine** Portfreigabe ins Internet; von unterwegs nur per VPN
@@ -61,6 +63,33 @@ Antwort: Body `{"results": {"<Raum>": "ok" | "<Fehler>"}}`, Fehlertexte: `"timeo
 `"abgelehnt: <errorCode>"`, `"nicht abgeholt"` (kein Abruf binnen 5 s → betrifft alle angenommenen Räume).
 Status `200` wenn alle `ok`, sonst `502`. `503`, wenn die Sprachausgabe > 10 s belegt ist (Stau → keine verspäteten
 Durchsagen). `500`, wenn Piper scheitert.
+
+### `POST /announce/audio?rooms=…` – eigene Aufnahme abspielen (nur Heimnetz)
+
+Zweck: Im iPhone-Kurzbefehl eingesprochene Aufnahme (echte Elternstimme) auf Sonos abspielen. Nur im LAN – der
+Cloudflare-Tunnel veröffentlicht weiterhin nur `/mcp` (Entscheidung 2026-12-12).
+
+**Belegt (Live 2026-12-12):** dieselbe AAC-M4A-Aufnahme über `/announce/audio` (→ WAV) auf Kind2 (Play:1): `200 ok`,
+von dir **gehört**. **Spike davor:** Kind2 (Play:1) nimmt einen M4A/AAC-Clip an (`success=True`) und holt ihn ab (`GET`),
+spielt ihn aber **nicht** ab (von dir bestätigt). „Abgeholt“ beweist also nur bei MP3/WAV „gespielt“. Deshalb wird
+**jede** Aufnahme serverseitig nach WAV (PCM 16 bit, mono, 22,05 kHz) umgewandelt – nie die Originaldatei ausgeliefert.
+
+Prüfreihenfolge:
+1. `Origin`-Header → `403`.
+2. `Content-Type` beginnt mit `audio/` oder ist `application/octet-stream` → sonst `415`. (Beide sind keine
+   CORS-„einfachen“ Typen → Browser bräuchten einen Preflight; `multipart/form-data` wird bewusst **nicht** angenommen.)
+3. `Content-Length` 1 Byte … 10 MiB → sonst `400`.
+4. Query-Parameter `rooms` Pflicht, gleiche Regeln wie `/announce` (Komma/Zeilen getrennt, `alle`, Groß/klein egal).
+5. Umwandlung mit **PyAV** (FFmpeg-Bibliotheken im Wheel): erster Audio-Stream → WAV. Nicht lesbar/kein Audio → `400`
+   „keine lesbare Audiodatei“. Länger als **60 s** → `400` (Abbruch beim Decodieren, nicht erst danach).
+   Härtung (Code-Review 2026-12-12): Abtastrate je Frame 8–192 kHz und Sekunden **vor** dem Hochrechnen prüfen
+   (sonst: 64-KiB-ADPCM mit 10 Hz → > 3 GB RAM); `protocol_whitelist=none` (sonst öffnet eine hochgeladene SDP-Datei
+   UDP-Ports); nur **ein** Upload gleichzeitig (sonst `503`); unvollständiger Body → `400`; mehrfaches `rooms` wird
+   zusammengeführt.
+6. Weiter wie `/announce`: Clip-Store, Abspielen parallel, Abruf-Prüfung, gleiche Antwort `{"results": …}`, `200`/`502`/`503`.
+   Der Synthese-Lock gilt auch hier (eine Ausgabe nach der anderen, CPU-Deckel).
+
+Logging: Räume, Ergebnis, Dauer der Aufnahme – nie der Inhalt.
 
 ### `GET|HEAD /clips/<id>.wav`
  `Content-Type: audio/wav`, `Content-Length`, kein `Range`
@@ -145,7 +174,7 @@ Ungültige Konfiguration → Dienst startet nicht, Fehlermeldung nennt die Varia
 ## 6. Technik
 
 - Python 3.13, Standardbibliothek (`http.server.ThreadingHTTPServer`, `asyncio`, `wave`, `io`, `secrets`,
-  `unicodedata`) + `piper-tts==1.9.1` + `sonos-websocket==0.2.0`.
+  `unicodedata`) + `piper-tts==1.9.1` + `sonos-websocket==0.2.0` + `av==19.1.0` (PyAV, Umwandlung von Aufnahmen).
 - Audioformat: **WAV** (Spike D0), kein ffmpeg im Image.
 - Stimme `de_DE-thorsten-medium` (`.onnx` + `.onnx.json`) beim Image-Build von Hugging Face, fester Commit, sha256 geprüft.
 - `PiperVoice` einmal beim Start geladen; Synthese hinter globalem `threading.Lock` (Thread-Sicherheit + CPU-Deckel).
@@ -205,4 +234,7 @@ diesen Dienst schützen; **auf Wunsch keine Authentifizierung**. Restrisiko akze
       mit `Origin` → `403`; Spec-Review + Code-Review
 - [x] **D6b** Veröffentlichung: grep auf private Daten leer; Repo `franzmathauser/sonos-announcer` angelegt; Workflow grün
       (erster Push: Manifest `denied` bei Paketanlage, Rerun grün); Image `linux/amd64` anonym pullbar
+- [ ] **D9 Audio-Aufnahme:** Unit-Tests (403/415/400/Räume/Länge/Decode-Fehler/200/502) grün; Decode-Test im Container
+      (AAC-M4A → WAV mono 16 bit, > 60 s abgelehnt, Müll abgelehnt); Live: M4A vom Mac über den Dienst auf Kind2 **hörbar** ✓
+      (von dir bestätigt); Kurzbefehl-Anleitung im README; Review
 - [ ] **D7** NAS-Abnahme (mit dir): Container-Manager-Projekt läuft; vom iPhone Kurzbefehl auf Play:1 + Play:3 (bestätigt: kein `Origin` → kein `403`); eine Box vom Strom → `502`, andere spielen; Cloudflare-Hostname + Access (MCP-OAuth) → Connector in claude.ai ruft `sonos-announce` auf

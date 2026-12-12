@@ -49,6 +49,21 @@ oder in Container Manager das Projekt stoppen, das Image aktualisieren und das P
 Mehrere ausgewählte Räume kommen als Text mit Zeilenumbrüchen an – das ist so vorgesehen.
 Funktioniert nur im Heimnetz bzw. über VPN.
 
+## iPhone-Kurzbefehl „Aufnahme“ (eigene Stimme)
+
+Statt Text die eigene Stimme: Aufnahme am iPhone, der Dienst wandelt sie in WAV um (Sonos spielt M4A-Clips nicht ab)
+und spielt sie auf den gewählten Boxen. Nur im Heimnetz. Höchstens 60 Sekunden.
+
+1. Neuer Kurzbefehl, Name z. B. **Aufnahme an Kinder** (Siri-Satz).
+2. **Audio aufnehmen** (Aufnahme starten: sofort, beenden: bei Tippen).
+3. **Liste** mit `alle` und euren Raumnamen → **Aus Liste auswählen**, „Mehrere auswählen“ an.
+4. **Text kombinieren** (Ausgewähltes Objekt, Trennzeichen: eigenes `,`) → **URL kodieren**.
+5. **Inhalte von URL abrufen**: URL `http://<NAS-IP>:8080/announce/audio?rooms=` + *URL-kodierter Text*,
+   Methode **POST**, Header `Content-Type: audio/mp4`, Anfragetext **Datei** = *Aufgenommenes Audio*.
+6. **Ergebnis anzeigen**.
+
+Aktionsnamen können je nach iOS-Version leicht abweichen.
+
 ## MCP (Claude)
 
 Endpunkt `POST /mcp` mit einem Werkzeug `sonos-announce(text, rooms)` – Claude kann damit Durchsagen machen
@@ -80,6 +95,9 @@ mit `initialize` (2025-03-26 … 2025-11-25); geprüft mit dem offiziellen Pytho
   Status `200` wenn alle `ok`, sonst `502`; `400` bei ungültiger Anfrage (mit Fehlermeldung);
   `503`, wenn gerade zu viele Durchsagen gleichzeitig kommen; `500`, wenn die Sprachausgabe scheitert
 
+`POST /announce/audio?rooms=Raum1,Raum2` – Body: Audiodatei (M4A, CAF, WAV, MP3 …), `Content-Type: audio/*` oder
+`application/octet-stream`, max. 10 MiB und 60 s. Gleiche Antwort wie `/announce`; `400` bei unlesbarer/zu langer Aufnahme.
+
 `GET /clips/<id>.wav` – wird von den Boxen abgerufen (5 min gültig).
 
 Beide POST-Endpunkte verlangen `Content-Type: application/json` und lehnen einen `Origin`-Header ab (`415`/`403`) –
@@ -92,6 +110,7 @@ Schutz davor, dass eine Webseite im Heimnetz heimlich Durchsagen auslöst.
 | `nicht abgeholt` | Box erreicht `BASE_URL` nicht: falsche NAS-IP/Port in `.env`, DSM-Firewall, Client-Isolation im WLAN |
 | `nicht erreichbar` / `timeout` | Box aus, IP geändert (feste IP vergeben), falsche IP in `ROOMS` |
 | `abgelehnt: …` | Box lehnt Clip ab (z. B. kein `AUDIO_CLIP`, falsche Player-ID) |
+| `415` beim Aufnahme-Kurzbefehl | Header `Content-Type: audio/mp4` in „Inhalte von URL abrufen“ setzen |
 | Container startet nicht | Log zeigt `Konfigurationsfehler: …` mit der betroffenen Variable |
 
 Log: Container Manager → Container → Protokoll. Durchsage-Texte werden nicht geloggt.
@@ -105,10 +124,10 @@ Keine Authentifizierung – bewusst, für das Heimnetz: jedes Gerät im LAN kann
 ## Entwicklung
 
 ```sh
-python3 -m unittest test_app test_mcp           # Unit-Tests, nur Standardbibliothek
+python3 -m unittest test_app test_mcp test_audio   # Unit-Tests, nur Standardbibliothek
 uv run --no-project --with mcp==2.3.0 python check_mcp_sdk.py   # MCP-Konformität (auch 1.30.0)
 docker build -t durchsage .
-docker run --rm durchsage python -m unittest test_app test_mcp test_tts   # inkl. Piper-Test
+docker run --rm durchsage python -m unittest test_app test_mcp test_audio test_tts   # inkl. Piper + PyAV
 ```
 
 Push auf `main` → GitHub Actions testet im Image und veröffentlicht `ghcr.io/franzmathauser/sonos-announcer:latest`.

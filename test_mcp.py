@@ -176,10 +176,10 @@ class LegacyTest(McpBase):
 
 class TransportTest(McpBase):
     def test_get_and_delete_405(self):
-        for m in ("GET", "DELETE"):
-            with self.subTest(m):
+        for m, path in (("GET", "/mcp"), ("DELETE", "/mcp"), ("GET", "/mcp?x=1")):
+            with self.subTest(m + " " + path):
                 c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-                c.request(m, "/mcp")
+                c.request(m, path)
                 r = c.getresponse()
                 self.assertEqual((r.status, r.getheader("Allow")), (405, "POST"))
 

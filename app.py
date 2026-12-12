@@ -1,5 +1,5 @@
 """Sonos-Durchsage: Text per HTTP annehmen, mit Piper sprechen, als native Sonos-Ansage abspielen. Siehe SPEC.md."""
-import asyncio, io, ipaddress, json, logging, os, re, secrets, sys, threading, time, unicodedata, wave
+import asyncio, io, ipaddress, json, logging, os, re, secrets, sys, threading, time, unicodedata, urllib.parse, wave
 from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +11,9 @@ FETCH_WAIT = 5  # s, bis mindestens eine Box den Clip abgeholt haben muss
 SYNTH_WAIT = 10  # s Warten auf die Sprachausgabe, danach 503 – verhindert verspätete Durchsagen bei Stau
 MAX_BODY = 4096
 MAX_MCP_BODY = 65536  # claude.ai schickt _meta (clientInfo, Capabilities) mit
+MAX_AUDIO_BODY = 10 * 1024 * 1024  # iPhone-Aufnahme, 60 s AAC sind deutlich kleiner
+MAX_AUDIO_SECONDS = 60
+AUDIO_RATE = 22050  # WAV für Sonos: 16 bit mono; Sprache braucht nicht mehr
 MAX_TEXT = 300
 DEFAULT_MODEL = "/app/voice/de_DE-thorsten-medium.onnx"
 CLIP_PATH = re.compile(r"^/clips/([A-Za-z0-9_-]+)\.wav$")
@@ -176,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, "audio/wav", head_only)
 
     def do_GET(self):
-        if self.path == "/mcp":  # kein Server-Push-Stream (zustandslos)
+        if self.path.partition("?")[0] == "/mcp":  # kein Server-Push-Stream (zustandslos)
             return self._json(405, {"error": "nur POST"}, extra={"Allow": "POST"})
         self._clip(head_only=False)
 
@@ -184,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
         self._clip(head_only=True)
 
     def do_DELETE(self):
-        if self.path == "/mcp":
+        if self.path.partition("?")[0] == "/mcp":
             return self._json(405, {"error": "nur POST"}, extra={"Allow": "POST"})
         self._json(404, {"error": "nicht gefunden"})
 
@@ -198,22 +201,28 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("Content-Length fehlt oder ist ungültig") from None
         if not 1 <= n <= limit:
             raise BadRequest(f"Body muss 1–{limit} Bytes groß sein")
-        return self.rfile.read(n)
+        raw = self.rfile.read(n)
+        if len(raw) != n:  # Verbindung abgerissen: keine halbe Aufnahme abspielen
+            raise BadRequest("Body unvollständig")
+        return raw
 
     def do_POST(self):
-        if self.path not in ("/announce", "/mcp"):
+        path, _, query = self.path.partition("?")
+        if path not in ("/announce", "/announce/audio", "/mcp"):
             return self._json(404, {"error": "nicht gefunden"})
         # DNS-Rebinding: Browser senden bei POST immer Origin; unsere Clients (Kurzbefehl, Claude) nicht
         if "Origin" in self.headers:
-            log.warning("Origin abgelehnt auf %s: %s", self.path, self.headers["Origin"])
-            return self._json(403, rpc_error(None, -32600, "Origin nicht erlaubt") if self.path == "/mcp" else {"error": "Origin nicht erlaubt"})
+            log.warning("Origin abgelehnt auf %s: %s", path, self.headers["Origin"])
+            return self._json(403, rpc_error(None, -32600, "Origin nicht erlaubt") if path == "/mcp" else {"error": "Origin nicht erlaubt"})
+        if path == "/announce/audio":
+            return self._announce_audio(query)
         if not self._is_json():  # CSRF: erzwingt bei Browsern einen Preflight, den wir nicht beantworten
             return self._json(415, {"error": "Content-Type muss application/json sein"})
         try:
-            raw = self._read_body(MAX_MCP_BODY if self.path == "/mcp" else MAX_BODY)
+            raw = self._read_body(MAX_MCP_BODY if path == "/mcp" else MAX_BODY)
         except BadRequest as e:
-            return self._json(400, {"error": str(e)} if self.path == "/announce" else rpc_error(None, -32600, str(e)))
-        if self.path == "/mcp":
+            return self._json(400, {"error": str(e)} if path == "/announce" else rpc_error(None, -32600, str(e)))
+        if path == "/mcp":
             status, reply = mcp_handle(self.server, raw, self.headers)
             return self._send(202) if reply is None else self._json(status, reply)
         try:
@@ -223,7 +232,69 @@ class Handler(BaseHTTPRequestHandler):
             text, rooms = validate(body, self.server.config)
         except ValueError as e:  # BadRequest und JSONDecodeError
             return self._json(400, {"error": str(e) if isinstance(e, BadRequest) else "Body ist kein gültiges JSON"})
-        self._json(*announce(self.server, text, rooms))
+        self._json(*announce(self.server, rooms, lambda: self.server.synth(text)))
+
+    def _announce_audio(self, query):
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        # audio/* und octet-stream sind keine CORS-„einfachen“ Typen → Browser bräuchten einen Preflight
+        if not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
+            return self._json(415, {"error": "Content-Type muss audio/* oder application/octet-stream sein"})
+        # Lesen (bis 10 MiB) + Decodieren ist teuer: nur ein Upload gleichzeitig, sonst sofort 503
+        if not self.server.upload_lock.acquire(blocking=False):
+            return self._json(503, {"error": "beschäftigt, bitte gleich nochmal"})
+        try:
+            data = self._read_body(MAX_AUDIO_BODY)
+            rooms = parse_rooms(",".join(urllib.parse.parse_qs(query).get("rooms", [])) or None, self.server.config)
+            wav = self.server.decode(data)
+        except BadRequest as e:
+            return self._json(400, {"error": str(e)})
+        finally:
+            self.server.upload_lock.release()
+        self._json(*announce(self.server, rooms, lambda: wav))
+
+
+def audio_to_wav(data: bytes) -> bytes:
+    """Beliebige Aufnahme (M4A/AAC vom iPhone, CAF, MP3, …) → WAV 16 bit mono. Sonos spielt M4A-Clips nicht ab."""
+    pcm, limit, seconds = bytearray(), MAX_AUDIO_SECONDS * AUDIO_RATE * 2, 0.0
+    too_long = BadRequest(f"Aufnahme ist länger als {MAX_AUDIO_SECONDS} s")
+    try:
+        import av
+
+        # protocol_whitelist none: FFmpeg darf aus der Datei heraus nichts öffnen (SDP → RTP/UDP, Playlists → HTTP)
+        with av.open(io.BytesIO(data), options={"protocol_whitelist": "none"}) as container:
+            if not container.streams.audio:
+                raise BadRequest("keine lesbare Audiodatei")
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_RATE)
+            for frame in container.decode(container.streams.audio[0]):
+                # vor dem Hochrechnen prüfen: 100 Hz im Header machen aus 64 KiB sonst Hunderte MB
+                if not 8000 <= frame.sample_rate <= 192000:
+                    raise BadRequest("Abtastrate nicht unterstützt (8–192 kHz)")
+                seconds += frame.samples / frame.sample_rate
+                if seconds > MAX_AUDIO_SECONDS:
+                    raise too_long
+                for out in resampler.resample(frame):
+                    pcm += out.to_ndarray().tobytes()
+                if len(pcm) > limit:  # früh abbrechen, nicht erst alles decodieren
+                    raise too_long
+            for out in resampler.resample(None):  # Resampler leeren
+                if out is not None:
+                    pcm += out.to_ndarray().tobytes()
+    except BadRequest:
+        raise
+    except Exception as e:  # FFmpeg-Fehler aller Art: kaputte oder keine Audiodatei
+        log.warning("Aufnahme nicht lesbar: %r", e)
+        raise BadRequest("keine lesbare Audiodatei") from None
+    if not pcm:
+        raise BadRequest("keine lesbare Audiodatei")
+    if len(pcm) > limit:
+        raise too_long
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(AUDIO_RATE)
+        w.writeframes(bytes(pcm))
+    return buf.getvalue()
 
 
 def validate(args: dict, cfg: Config):
@@ -233,14 +304,15 @@ def validate(args: dict, cfg: Config):
     return text.strip(), parse_rooms(args.get("rooms"), cfg)
 
 
-def announce(srv, text: str, rooms: list):
-    """Gemeinsamer Kern für /announce und MCP. Liefert (HTTP-Status, Antwort-Objekt)."""
+def announce(srv, rooms: list, produce):
+    """Gemeinsamer Kern für /announce, /announce/audio und MCP. `produce()` liefert das WAV.
+    Rückgabe: (HTTP-Status, Antwort-Objekt)."""
     t0 = time.monotonic()
     # Piper/espeak nicht thread-sicher; der Lock deckelt zugleich die CPU-Last
     if not srv.synth_lock.acquire(timeout=SYNTH_WAIT):
         return 503, {"error": "beschäftigt, bitte gleich nochmal"}
     try:
-        wav = srv.synth(text)
+        wav = produce()
     except Exception:
         log.exception("Sprachausgabe fehlgeschlagen")
         return 500, {"error": "Sprachausgabe fehlgeschlagen"}
@@ -308,7 +380,7 @@ def _call_tool(srv, params) -> dict:
         text, rooms = validate(args, srv.config)
     except BadRequest as e:  # Eingabefehler als Tool-Ergebnis, damit das Modell korrigieren kann
         return _tool_result(str(e), True)
-    status, reply = announce(srv, text, rooms)
+    status, reply = announce(srv, rooms, lambda: srv.synth(text))
     if "results" not in reply:
         return _tool_result(reply["error"], True)
     return _tool_result("\n".join(f"{room}: {r}" for room, r in reply["results"].items()), status != 200)
@@ -372,7 +444,8 @@ def make_server(config, synth, play, host="0.0.0.0", port=8080) -> ThreadingHTTP
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     srv.config, srv.synth, srv.play = config, synth, play
-    srv.store, srv.synth_lock = ClipStore(), threading.Lock()
+    srv.store, srv.synth_lock, srv.decode = ClipStore(), threading.Lock(), audio_to_wav
+    srv.upload_lock = threading.Lock()
     return srv
 
 

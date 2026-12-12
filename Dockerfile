@@ -14,7 +14,7 @@ RUN cd /app/voice \
     | sha256sum -c - \
  && chmod 644 /app/voice/*
 
-COPY app.py test_app.py test_mcp.py test_tts.py ./
+COPY app.py test_app.py test_mcp.py test_audio.py test_tts.py ./
 USER nobody
 EXPOSE 8080
 STOPSIGNAL SIGINT
