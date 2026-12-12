@@ -1,0 +1,7 @@
+services:
+  sonos-announcer:
+    image: ghcr.io/franzmathauser/sonos-announcer:latest
+    ports:
+      - "8080:8080"  # Host-Port muss zu BASE_URL in .env passen
+    env_file: .env
+    restart: unless-stopped
