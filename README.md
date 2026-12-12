@@ -28,9 +28,6 @@ Voraussetzung: Sonos-Boxen mit S2-Firmware, die `AUDIO_CLIP` unterstützen (gete
      -d '{"text": "Test", "rooms": ["Küche"]}'
    ```
 
-Einmalig nach dem ersten GitHub-Build: auf GitHub unter *Packages → sonos-announcer → Package settings*
-die Sichtbarkeit auf **Public** stellen, damit das NAS ohne Login ziehen kann.
-
 Bei einem Konfigurationsfehler beendet sich der Container mit Meldung und wird wegen `restart: unless-stopped`
 immer wieder gestartet – Log lesen, `.env` korrigieren, Projekt neu starten.
 
@@ -115,4 +112,6 @@ docker run --rm durchsage python -m unittest test_app test_mcp test_tts   # inkl
 ```
 
 Push auf `main` → GitHub Actions testet im Image und veröffentlicht `ghcr.io/franzmathauser/sonos-announcer:latest`.
+Das Paket ist öffentlich (erbt die Sichtbarkeit des Repos), das NAS zieht ohne Login. Schlägt beim allerersten
+Push eines neuen Pakets das Manifest mit `denied` fehl, den Lauf einfach erneut starten (`gh run rerun <id>`).
 Details und Entscheidungen: [SPEC.md](SPEC.md).

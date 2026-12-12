@@ -196,12 +196,13 @@ diesen Dienst schützen; **auf Wunsch keine Authentifizierung**. Restrisiko akze
       Clip 200 (GET/HEAD, Header) / 404 / abgelaufen / Store-Limit; 200 alle ok; 502 Teilausfall;
       hängender Raum → andere ok, Antwort ≤ ~9 s; „nicht abgeholt“
 - [x] **D3** Piper erzeugt im Container aus deutschem Text gültiges Audio (> 0,5 s)
-- [~] **D4** Image baut (lokal arm64 ✓; `linux/amd64` erst in CI → D6b), Container startet; ohne `ROOMS`/`BASE_URL` Start verweigert
+- [x] **D4** Image baut (lokal arm64; `linux/amd64` in CI, Run 48962557595), Container startet; ohne `ROOMS`/`BASE_URL` Start verweigert
 - [x] **D5** Live-Test aus dem Container auf dem Mac: Kind2 mit laufender Musik (Status vorher/nachher), zwei Durchsagen direkt hintereinander, eine bewusst falsche `BASE_URL` → `"nicht abgeholt"`
 - [x] **D6** Code-Review (Reviewer + Adversarial + Arbitrator) gegen diese Spec, Findings behoben
 - [x] **D8 MCP:** Unit-Tests (beide Ären, Header-Prüfung, Origin, 405, Notifications, Tool-Fehler) grün; Konformität
       mit offiziellem MCP-Python-SDK **2.3.0** (modern, 2026-07-28) **und 1.30.0** (legacy, `initialize`):
       Werkzeugliste + `tools/call` funktionieren (auch in CI vor dem Push); `/announce` ohne JSON-Content-Type → `415`,
       mit `Origin` → `403`; Spec-Review + Code-Review
-- [ ] **D6b** Veröffentlichung: grep auf private Daten leer; Repo angelegt (nach Freigabe); Workflow grün; Image anonym pullbar
+- [x] **D6b** Veröffentlichung: grep auf private Daten leer; Repo `franzmathauser/sonos-announcer` angelegt; Workflow grün
+      (erster Push: Manifest `denied` bei Paketanlage, Rerun grün); Image `linux/amd64` anonym pullbar
 - [ ] **D7** NAS-Abnahme (mit dir): Container-Manager-Projekt läuft; vom iPhone Kurzbefehl auf Play:1 + Play:3 (bestätigt: kein `Origin` → kein `403`); eine Box vom Strom → `502`, andere spielen; Cloudflare-Hostname + Access (MCP-OAuth) → Connector in claude.ai ruft `sonos-announce` auf
